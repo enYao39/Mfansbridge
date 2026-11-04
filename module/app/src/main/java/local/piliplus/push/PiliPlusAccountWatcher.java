@@ -1,6 +1,7 @@
 package local.piliplus.push;
 
 import android.content.BroadcastReceiver;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -22,6 +23,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /** Reads only the AccountType.main entry from PiliPlus's Hive account box. */
 final class PiliPlusAccountWatcher {
     private static final String TAG = "PiliPlusPush";
+    static final String ACTION_CHECK_ACCOUNT_SNAPSHOT =
+            "local.piliplus.push.CHECK_ACCOUNT_SNAPSHOT";
+    static final String EXTRA_SNAPSHOT_PACKAGE = "snapshot_package";
+    private static final String MODULE_PACKAGE = "local.piliplus.push";
     private static final String PILIPLUS_PACKAGE = "com.example.piliplus";
     private static final String ACTION_REQUEST_ACCOUNT_STATE =
             "local.piliplus.push.REQUEST_ACCOUNT_STATE";
@@ -48,36 +53,44 @@ final class PiliPlusAccountWatcher {
                 ? context : context.getApplicationContext();
         File accountFile = new File(new File(appContext.getFilesDir(), "hive"), "account.hive");
         registerSnapshotRequestReceiver(appContext, accountFile);
-        EXECUTOR.schedule(() -> {
-            if (!shouldReadSnapshot(appContext)) {
-                DebugLogSettings.log(TAG,
-                        "main_account_watch startup_snapshot_read=skipped reason=snapshot_current");
-                return;
-            }
-            if (!readAndReport(appContext, accountFile)) {
-                EXECUTOR.schedule(() -> readAndReport(appContext, accountFile),
-                        MISSING_BOX_RETRY_DELAY_SECONDS, TimeUnit.SECONDS);
-            }
-        },
+        // Bootstrap through an explicit receiver: the host cannot resolve our provider
+        // until the module has granted it visibility through a URI permission.
+        EXECUTOR.schedule(() -> requestSnapshotCheck(appContext),
                 STARTUP_CHECK_DELAY_SECONDS, TimeUnit.SECONDS);
         DebugLogSettings.log(TAG, "main_account_watch started package=" + appContext.getPackageName()
                 + " account_box_initially_present=" + accountFile.isFile());
     }
 
-    private static boolean shouldReadSnapshot(Context context) {
+    private static void requestSnapshotCheck(Context context) {
         try {
-            android.os.Bundle result = context.getContentResolver().call(
-                    DebugLogSettings.CONTENT_URI,
-                    DebugLogSettings.METHOD_SHOULD_READ_ACCOUNT_SNAPSHOT, null, null);
-            return result != null && result.getBoolean("should_read", false);
-        } catch (Throwable ignored) {
-            return false;
+            Intent check = new Intent(ACTION_CHECK_ACCOUNT_SNAPSHOT);
+            check.setComponent(new ComponentName(MODULE_PACKAGE,
+                    MODULE_PACKAGE + ".MainAccountStateReceiver"));
+            check.putExtra(EXTRA_SNAPSHOT_PACKAGE, context.getPackageName());
+            context.sendBroadcast(check);
+        } catch (Throwable error) {
+            android.util.Log.w(TAG, "main_account_watch startup_check_failed", error);
         }
+    }
+
+    static boolean isSupportedPackage(String packageName) {
+        return PILIPLUS_PACKAGE.equals(packageName)
+                || "com.example.piliplus.debug".equals(packageName)
+                || "com.example.piliplus.dev".equals(packageName);
     }
 
     /** Ask a running PiliPlus process to refresh its account snapshot on explicit user action. */
     static void requestFreshSnapshot(Context context) {
+        requestFreshSnapshot(context, PILIPLUS_PACKAGE);
+    }
+
+    static void requestFreshSnapshot(Context context, String targetPackage) {
+        if (!isSupportedPackage(targetPackage)) return;
         try {
+            // URI grants also establish provider package visibility for the recipient.
+            // Provider.call still verifies the actual Binder caller UID and nonce.
+            context.grantUriPermission(targetPackage, DebugLogSettings.CONTENT_URI,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION);
             String nonce = UUID.randomUUID().toString() + UUID.randomUUID();
             context.getSharedPreferences("push_state", Context.MODE_PRIVATE).edit()
                     .putBoolean("main_account_snapshot_refresh_pending", true)
@@ -85,13 +98,12 @@ final class PiliPlusAccountWatcher {
                     .putLong("main_account_snapshot_request_time", System.currentTimeMillis())
                     .apply();
             Intent request = new Intent(ACTION_REQUEST_ACCOUNT_STATE);
-            request.setPackage(PILIPLUS_PACKAGE);
+            request.setPackage(targetPackage);
             request.putExtra(DebugLogSettings.EXTRA_ACCOUNT_SNAPSHOT_NONCE, nonce);
             context.sendBroadcast(request);
-            DebugLogSettings.log(TAG, "main_account_watch refresh_requested target=" + PILIPLUS_PACKAGE);
+            DebugLogSettings.log(TAG, "main_account_watch refresh_requested target=" + targetPackage);
         } catch (Throwable error) {
-            DebugLogSettings.log(TAG, "main_account_watch refresh_request_failed exception="
-                    + error.getClass().getSimpleName());
+            android.util.Log.w(TAG, "main_account_watch refresh_request_failed", error);
         }
     }
 
@@ -108,6 +120,7 @@ final class PiliPlusAccountWatcher {
                     try {
                         EXECUTOR.execute(() -> {
                             try {
+                                DebugLogSettings.refreshRemote(context);
                                 if (!isAuthorizedSnapshotRequest(context, nonce)) {
                                     DebugLogSettings.log(TAG,
                                             "main_account_watch refresh_request=rejected reason=invalid_nonce");
@@ -151,7 +164,8 @@ final class PiliPlusAccountWatcher {
                     DebugLogSettings.METHOD_CONSUME_ACCOUNT_SNAPSHOT_REQUEST,
                     nonce, null);
             return result != null && result.getBoolean("authorized", false);
-        } catch (Throwable ignored) {
+        } catch (Throwable error) {
+            android.util.Log.w(TAG, "main_account_watch authorization_call_failed", error);
             return false;
         }
     }
@@ -164,8 +178,7 @@ final class PiliPlusAccountWatcher {
         try {
             MainAccountState state = HiveAccountReader.read(accountFile);
             if (state.valid) {
-                reportSnapshot(context, state.mid, state.accessKey, state.buvid3);
-                return true;
+                return reportSnapshot(context, state.mid, state.accessKey, state.buvid3);
             }
             DebugLogSettings.log(TAG, "main_account_watch snapshot_read_skipped reason=invalid_account_box");
             return false;
@@ -178,7 +191,7 @@ final class PiliPlusAccountWatcher {
         }
     }
 
-    private static void reportSnapshot(Context context, String mainMid, String accessKey,
+    private static boolean reportSnapshot(Context context, String mainMid, String accessKey,
                                        String buvid3) {
         String normalized = mainMid == null ? "" : mainMid;
         String normalizedAccessKey = accessKey == null ? "" : accessKey;
@@ -187,10 +200,10 @@ final class PiliPlusAccountWatcher {
                 + !normalized.isEmpty() + " server_auth_present="
                 + (!normalized.isEmpty() && !normalizedAccessKey.isEmpty())
                 + " buvid_present=" + !normalizedBuvid3.isEmpty());
-        sendAccountState(context, normalized, normalizedAccessKey, normalizedBuvid3);
+        return sendAccountState(context, normalized, normalizedAccessKey, normalizedBuvid3);
     }
 
-    private static void sendAccountState(Context context, String mainMid, String accessKey,
+    private static boolean sendAccountState(Context context, String mainMid, String accessKey,
                                          String buvid3) {
         try {
             android.os.Bundle snapshot = new android.os.Bundle();
@@ -204,9 +217,11 @@ final class PiliPlusAccountWatcher {
             boolean accepted = result != null && result.getBoolean("accepted", false);
             DebugLogSettings.log(TAG, "main_account_watch dispatch_accepted=" + accepted
                     + " main_account_present=" + (mainMid != null && !mainMid.isEmpty()));
+            if (!accepted) android.util.Log.w(TAG, "main_account_watch dispatch_rejected");
+            return accepted;
         } catch (Throwable error) {
-            DebugLogSettings.log(TAG, "main_account_watch dispatch_failed exception="
-                    + error.getClass().getSimpleName());
+            android.util.Log.w(TAG, "main_account_watch dispatch_failed", error);
+            return false;
         }
     }
 

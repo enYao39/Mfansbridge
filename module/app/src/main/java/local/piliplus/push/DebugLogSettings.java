@@ -74,7 +74,7 @@ final class DebugLogSettings {
         if (enabled) Log.i(tag, message);
     }
 
-    private static void refreshRemote(Context context) {
+    static void refreshRemote(Context context) {
         try {
             ContentResolver resolver = context.getContentResolver();
             Bundle result = resolver.call(CONTENT_URI, METHOD_GET_ENABLED, null, null);

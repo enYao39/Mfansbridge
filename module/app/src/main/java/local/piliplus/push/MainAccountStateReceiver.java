@@ -17,6 +17,17 @@ public final class MainAccountStateReceiver extends BroadcastReceiver {
         if (intent == null) {
             return;
         }
+        if (PiliPlusAccountWatcher.ACTION_CHECK_ACCOUNT_SNAPSHOT.equals(intent.getAction())) {
+            String targetPackage = intent.getStringExtra(
+                    PiliPlusAccountWatcher.EXTRA_SNAPSHOT_PACKAGE);
+            if (!PiliPlusAccountWatcher.isSupportedPackage(targetPackage)) return;
+            SharedPreferences state = context.getSharedPreferences("push_state", Context.MODE_PRIVATE);
+            if (!state.getBoolean("main_account_state_received", false)
+                    || state.getBoolean("main_account_snapshot_refresh_pending", false)) {
+                PiliPlusAccountWatcher.requestFreshSnapshot(context, targetPackage);
+            }
+            return;
+        }
         if (ACTION_SERVER_BINDING_RESULT.equals(intent.getAction())) {
             handleServerBindingResult(context, intent);
             return;

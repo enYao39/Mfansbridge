@@ -133,8 +133,8 @@ java --module jdk.compiler/com.sun.tools.javac.Main \
     --manifest app/src/main/AndroidManifest.xml \
     --min-sdk-version 26 \
     --target-sdk-version 35 \
-    --version-code 18 \
-    --version-name 0.1.17 \
+    --version-code 20 \
+    --version-name 0.1.19 \
     --debug-mode \
     -o "$WORK/base.apk" \
     "$WORK/resources.zip"

@@ -68,6 +68,7 @@
             android:enabled="true"
             android:exported="true">
             <intent-filter>
+                <action android:name="local.piliplus.push.CHECK_ACCOUNT_SNAPSHOT" />
                 <action android:name="local.piliplus.push.BILI_PUSH_TOKEN_RESULT" />
                 <action android:name="local.piliplus.push.BILI_LINK_SETTINGS_RESULT" />
             </intent-filter>
@@ -75,6 +76,8 @@
         <provider
             android:name="local.piliplus.push.DebugSettingsProvider"
             android:authorities="local.piliplus.push.debugsettings"
-            android:exported="true" />
+            android:exported="true">
+            <grant-uri-permission android:path="/settings" />
+        </provider>
     </application>
 </manifest>

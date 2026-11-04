@@ -94,7 +94,7 @@ public final class PiliPlusPushModule extends XposedModule {
         String packageName = param.getPackageName();
         if ("com.xiaomi.xmsf".equals(packageName)) {
             installXmsfDebugLogObserver();
-            installXmsfPiliPlusIconAliasHook(param.getDefaultClassLoader());
+            installXmsfNotificationIconIdentityHook(param.getDefaultClassLoader());
             installBilibiliAliasPolicyHook(param.getDefaultClassLoader());
             installXmsfBilibiliPackagePresenceHook(param.getDefaultClassLoader());
             installXmsfPendingIntentClickRedirector(param.getDefaultClassLoader());
@@ -350,61 +350,48 @@ public final class PiliPlusPushModule extends XposedModule {
         return null;
     }
 
-    /** Reuse MiPushFramework's bundled Bilibili ANIP glyph for PiliPlus notifications. */
-    private void installXmsfPiliPlusIconAliasHook(ClassLoader classLoader) {
-        String ownerName = "com.xiaomi.xmsf.provider.IconPackProvider";
+    /** Restore icon lookup identity after Manager has written its final attribution extras. */
+    private void installXmsfNotificationIconIdentityHook(ClassLoader classLoader) {
+        String ownerName = "android.app.INotificationManager$Stub$Proxy";
         try {
             Class<?> owner = Class.forName(ownerName, false, classLoader);
             int installed = 0;
             for (Method method : owner.getDeclaredMethods()) {
                 Class<?>[] types = method.getParameterTypes();
-                if (!"query".equals(method.getName()) || types.length != 5
-                        || types[0] != Uri.class) {
+                if (!"enqueueNotificationWithTag".equals(method.getName())
+                        || types.length < 5 || types[0] != String.class
+                        || !java.util.Arrays.asList(types).contains(Notification.class)) {
                     continue;
                 }
-                String key = "xmsf:piliplus-icon-alias:" + method.toGenericString();
-                if (!observerHooks.add(key)) {
-                    continue;
-                }
+                String key = "xmsf:final-icon-identity:" + method.toGenericString();
+                if (!observerHooks.add(key)) continue;
                 deoptimize(method);
                 hook(method)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
                             List<Object> args = chain.getArgs();
-                            if (args.isEmpty() || !(args.get(0) instanceof Uri)) {
-                                return chain.proceed();
-                            }
-                            Uri requestUri = (Uri) args.get(0);
-                            if (!"com.xiaomi.xmsf.iconpack".equals(requestUri.getAuthority())
-                                    || !"icon".equals(requestUri.getLastPathSegment())
-                                    || !PILIPLUS_PACKAGE.equals(
-                                            requestUri.getQueryParameter("package"))) {
-                                return chain.proceed();
-                            }
-
-                            Uri.Builder aliasedUri = requestUri.buildUpon().clearQuery();
-                            for (String name : requestUri.getQueryParameterNames()) {
-                                List<String> values = requestUri.getQueryParameters(name);
-                                for (String value : values) {
-                                    aliasedUri.appendQueryParameter(
-                                            name,
-                                            "package".equals(name)
-                                                    ? BILIBILI_DONOR_PACKAGE : value);
+                            if (!args.isEmpty() && TARGET_PACKAGES.contains(args.get(0))) {
+                                for (Object arg : args) {
+                                    if (!(arg instanceof Notification)) continue;
+                                    Notification notification = (Notification) arg;
+                                    String channel = notification.getChannelId();
+                                    // Scope this framework hook to XMSF's managed PiliPlus posts,
+                                    // including the Manager-generated group summary.
+                                    if (channel != null && channel.startsWith("mipush_")) {
+                                        preserveBilibiliIconLookupIdentity(args.toArray());
+                                        log("notification final icon identity package=" + args.get(0)
+                                                + " icon_lookup_package=" + BILIBILI_DONOR_PACKAGE
+                                                + " small_icon=" + notification.getSmallIcon());
+                                    }
                                 }
                             }
-                            Object[] replacementArgs = args.toArray();
-                            replacementArgs[0] = aliasedUri.build();
-                            Object result = chain.proceed(replacementArgs);
-                            log("xmsf icon alias requested=" + PILIPLUS_PACKAGE
-                                    + " source=" + BILIBILI_DONOR_PACKAGE
-                                    + " hit=" + (result != null));
-                            return result;
+                            return chain.proceed();
                         });
                 installed++;
             }
-            log("xmsf PiliPlus icon alias hooks installed=" + installed);
+            log("xmsf final notification icon identity hooks installed=" + installed);
         } catch (Throwable error) {
-            log("xmsf PiliPlus icon alias hook unavailable exception="
+            log("xmsf final notification icon identity hook unavailable exception="
                     + error.getClass().getSimpleName());
         }
     }
@@ -628,6 +615,7 @@ public final class PiliPlusPushModule extends XposedModule {
             }
             extras.putString("target_package", BILIBILI_DONOR_PACKAGE);
             extras.putString("miui.targetPkg", BILIBILI_DONOR_PACKAGE);
+            extras.putString("xmsf_target_package", BILIBILI_DONOR_PACKAGE);
             return true;
         }
         return false;
