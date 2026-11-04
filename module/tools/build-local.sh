@@ -4,6 +4,20 @@ set -euo pipefail
 PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$PROJECT_ROOT"
 
+CREDENTIALS_JSON="${BILIPUSH_CREDENTIALS_JSON:-}"
+if [[ -z "$CREDENTIALS_JSON" && -f app/credentials.local.json ]]; then
+    CREDENTIALS_JSON="app/credentials.local.json"
+fi
+if [[ -n "$CREDENTIALS_JSON" && ! -f "$CREDENTIALS_JSON" ]]; then
+    echo "Bilibili credentials JSON not found: $CREDENTIALS_JSON" >&2
+    exit 2
+fi
+if [[ -z "$CREDENTIALS_JSON" ]]; then
+    echo "No local credentials JSON found; building without custom Bilibili API credentials." >&2
+else
+    echo "Using local Bilibili credential configuration."
+fi
+
 SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
 if [[ -z "$SDK_DIR" || ! -d "$SDK_DIR" ]]; then
     echo "Set ANDROID_HOME or ANDROID_SDK_ROOT to an installed Android SDK." >&2
@@ -44,8 +58,8 @@ with zipfile.ZipFile(sys.argv[1]) as aar:
 PY
 
 mapfile -t JAVA_SOURCES < <(find app/src/main/java -type f -name '*.java' -print | sort)
-if [[ -n "${BILIPUSH_CREDENTIALS_JSON:-}" ]]; then
-    python3 - "$BILIPUSH_CREDENTIALS_JSON" \
+if [[ -n "$CREDENTIALS_JSON" ]]; then
+    python3 - "$CREDENTIALS_JSON" \
         "$WORK/generated/local/piliplus/push/GeneratedBilibiliCredentials.java" <<'PY'
 import json
 import sys
@@ -66,7 +80,7 @@ with open(sys.argv[2], "w", encoding="utf-8") as output:
 PY
     JAVA_SOURCES+=("$WORK/generated/local/piliplus/push/GeneratedBilibiliCredentials.java")
 
-    python3 - "$BILIPUSH_CREDENTIALS_JSON" \
+    python3 - "$CREDENTIALS_JSON" \
         "$WORK/generated/local/piliplus/push/GeneratedBilibiliPushApiCredentials.java" <<'PY'
 import json
 import sys
