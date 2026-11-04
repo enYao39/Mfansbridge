@@ -2,6 +2,7 @@ package local.piliplus.push;
 
 import android.app.Application;
 import android.app.Activity;
+import android.app.Notification;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.ComponentName;
@@ -605,6 +606,33 @@ public final class PiliPlusPushModule extends XposedModule {
         log("xmsf notification target hooks installed=" + installed);
     }
 
+    /** Keep the MiPush icon owner intact while the notification is posted as PiliPlus. */
+    private boolean preserveBilibiliIconLookupIdentity(Object[] args) {
+        for (Object arg : args) {
+            if (!(arg instanceof Notification)) {
+                continue;
+            }
+            Notification notification = (Notification) arg;
+            Bundle extras = notification.extras;
+            if (extras == null) {
+                try {
+                    Field extrasField = Notification.class.getDeclaredField("extras");
+                    extrasField.setAccessible(true);
+                    extras = new Bundle();
+                    extrasField.set(notification, extras);
+                } catch (Throwable error) {
+                    log("notification icon lookup identity unavailable exception="
+                            + error.getClass().getSimpleName());
+                    return false;
+                }
+            }
+            extras.putString("target_package", BILIBILI_DONOR_PACKAGE);
+            extras.putString("miui.targetPkg", BILIBILI_DONOR_PACKAGE);
+            return true;
+        }
+        return false;
+    }
+
     /** Evaluate Bilibili push permission against the installed PiliPlus notification owner. */
     private void installXmsfBilibiliNotificationPermissionAlias(ClassLoader classLoader) {
         String ownerName = "com.xiaomi.channel.commonutils.android.AppInfoUtils";
@@ -703,11 +731,15 @@ public final class PiliPlusPushModule extends XposedModule {
                             }
                             Object[] replacementArgs = args.toArray();
                             replacementArgs[packageIndex] = piliPackage;
+                            boolean iconLookupIdentityPreserved = method.getName().startsWith("notify")
+                                    && preserveBilibiliIconLookupIdentity(replacementArgs);
                             String notificationMetadata = notificationMetadata(method.getName(),
                                     replacementArgs);
                             log("notification target redirected source=" + owner.getSimpleName()
                                     + "." + method.getName() + " registration_identity="
                                     + BILIBILI_DONOR_PACKAGE + " display_package=" + piliPackage
+                                    + (iconLookupIdentityPreserved
+                                            ? " icon_lookup_package=" + BILIBILI_DONOR_PACKAGE : "")
                                     + notificationMetadata);
                             return chain.proceed(replacementArgs);
                         });
