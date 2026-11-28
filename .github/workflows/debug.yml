@@ -1,0 +1,129 @@
+name: Compressed public debug APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'module/**'
+      - '.github/workflows/debug.yml'
+  pull_request:
+    paths:
+      - 'module/**'
+      - '.github/workflows/debug.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK
+        run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+          cache-disabled: true
+
+      - name: Prepare isolated public sources and CI-only shrinking rules
+        shell: bash
+        run: |
+          set -euo pipefail
+          ci_build_dir="$RUNNER_TEMP/piliplus-public-debug"
+          mkdir -p "$ci_build_dir"
+          # Only committed sources enter CI; ignored local API JSON and generated
+          # credential classes in build/ are never copied. Do not call build-local.sh.
+          git archive HEAD module | tar -x -C "$ci_build_dir"
+          python3 - "$ci_build_dir/module" <<'PY'
+          import pathlib
+          import sys
+          root = pathlib.Path(sys.argv[1])
+          forbidden = [p for p in root.rglob('*') if p.is_file() and (
+              (p.suffix == '.json' and any(k in p.name.lower()
+                  for k in ('credential', 'secret', 'private')))
+              or (p.name.startswith('GeneratedBilibili') and p.suffix == '.java')
+          )]
+          if forbidden:
+              raise SystemExit('Public build refuses credential files or generated API classes')
+          PY
+          cat > "$ci_build_dir/ci-rules.pro" <<'PRO'
+          # LSPosed loads this entry by its name in META-INF/xposed/java_init.list.
+          -keep class local.piliplus.push.PiliPlusPushModule {
+              public <init>(...);
+              public *;
+          }
+          PRO
+          cat > "$ci_build_dir/ci.init.gradle" <<'GRADLE'
+          gradle.beforeProject { project ->
+              project.pluginManager.withPlugin('com.android.application') {
+                  project.extensions.getByName('androidComponents').finalizeDsl { android ->
+                      def debug = android.buildTypes.getByName('debug')
+                      debug.minifyEnabled = true
+                      debug.shrinkResources = true
+                      debug.proguardFiles(
+                          android.getDefaultProguardFile('proguard-android-optimize.txt'),
+                          new File(project.rootDir.parentFile, 'ci-rules.pro')
+                      )
+                  }
+              }
+          }
+          GRADLE
+          echo "CI_BUILD_DIR=$ci_build_dir" >> "$GITHUB_ENV"
+
+      - name: Build compressed debug APK without private API injection
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle --no-daemon --console=plain \
+            -p "$CI_BUILD_DIR/module" \
+            --init-script "$CI_BUILD_DIR/ci.init.gradle" \
+            :app:assembleDebug
+
+      - name: Verify public APK and LSPosed entry
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk="$CI_BUILD_DIR/module/app/build/outputs/apk/debug/app-debug.apk"
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          "$tools/apksigner" verify "$apk"
+          unzip -p "$apk" classes.dex > "$CI_BUILD_DIR/classes.dex"
+          "$tools/dexdump" "$CI_BUILD_DIR/classes.dex" > "$CI_BUILD_DIR/dex.txt"
+          python3 - "$apk" "$CI_BUILD_DIR/dex.txt" <<'PY'
+          import pathlib
+          import re
+          import sys
+          import zipfile
+          classes = set(re.findall(r"Class descriptor\s*:\s*'([^']+)'",
+                                   pathlib.Path(sys.argv[2]).read_text(errors='replace')))
+          entry = 'local.piliplus.push.PiliPlusPushModule'
+          assert 'L' + entry.replace('.', '/') + ';' in classes, 'LSPosed entry removed'
+          assert not any('GeneratedBilibili' in name for name in classes), 'Private API class included'
+          with zipfile.ZipFile(sys.argv[1]) as apk:
+              assert entry in apk.read('META-INF/xposed/java_init.list').decode().splitlines()
+          print('Verified: signed APK, preserved LSPosed entry, no generated private API classes')
+          PY
+          test -s "$CI_BUILD_DIR/module/app/build/outputs/mapping/debug/mapping.txt"
+
+      - name: Upload debug APK and R8 mapping
+        uses: actions/upload-artifact@v4
+        with:
+          name: PiliPlusPush-debug-minified
+          path: |
+            ${{ env.CI_BUILD_DIR }}/module/app/build/outputs/apk/debug/app-debug.apk
+            ${{ env.CI_BUILD_DIR }}/module/app/build/outputs/mapping/debug/mapping.txt
+          if-no-files-found: error
+          compression-level: 9
+          retention-days: 14
